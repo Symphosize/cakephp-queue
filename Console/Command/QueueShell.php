@@ -6,6 +6,7 @@ if (!defined('FORMAT_DB_DATETIME')) {
 }
 
 App::uses('Folder', 'Utility');
+App::uses('ConnectionManager', 'Model');
 App::uses('AppShell', 'Console/Command');
 
 /**
@@ -414,6 +415,10 @@ class QueueShell extends AppShell {
                         $errorMessage = 'No ' . $taskname . 'Task found for job type "' . $data['jobtype'] . '" (job ' . $data['id'] . ')';
                         $this->_logError($errorMessage);
                     } else {
+                        //tasks are reused across jobs, so a message left by an earlier job must not label this one
+                        if (property_exists($this->{$taskname}, 'failureMessage')) {
+                            $this->{$taskname}->failureMessage = null;
+                        }
                         //prevent tasks that don't catch their own errors (or throw PHP Errors) from killing this worker
                         try {
                             if ($this->{$taskname}->autoUnserialize) {
@@ -430,12 +435,22 @@ class QueueShell extends AppShell {
                         }
                     }
 
+                    //must run before marking the job, which writes through the same connections
+                    if ($this->_rollbackOpenTransactions() > 0) {
+                        $leakMessage = $taskname . ' left a database transaction open (job ' . $data['id'] . '); rolled back';
+                        $this->_logError($leakMessage);
+                        $return = false;
+                        if ($errorMessage === null) {
+                            $errorMessage = $leakMessage;
+                        }
+                    }
+
                     if ($return) {
                         $this->QueuedTask->markJobDoneSqs($data, $queueUrl);
                         $this->out('Job Finished.');
                     } else {
                         $failureMessage = $errorMessage;
-                        if ($this->hasTask($taskname) && !empty($this->{$taskname}->failureMessage)) {
+                        if ($errorMessage === null && $this->hasTask($taskname) && !empty($this->{$taskname}->failureMessage)) {
                             $failureMessage = $this->{$taskname}->failureMessage;
                         }
                         $this->QueuedTask->markJobFailedSqs($data, $queueUrl, $failureMessage);
@@ -656,6 +671,35 @@ class QueueShell extends AppShell {
 			$message = $type . ' ' . $pid;
 			CakeLog::write('queue', $message);
 		}
+	}
+
+/**
+ * Roll back any transaction a job left open on a loaded datasource.
+ * rollback() only drops one nesting level per call, so it repeats until PDO
+ * reports the transaction closed.
+ *
+ * @return int Number of datasources that had an open transaction.
+ */
+	protected function _rollbackOpenTransactions() {
+		$leaked = 0;
+		foreach (ConnectionManager::sourceList() as $name) {
+			$db = ConnectionManager::getDataSource($name);
+			if (!($db instanceof DboSource)) {
+				continue;
+			}
+			$connection = $db->getConnection();
+			if (!($connection instanceof PDO) || !$connection->inTransaction()) {
+				continue;
+			}
+			$leaked++;
+			while ($connection->inTransaction() && $db->rollback()) {
+			}
+			if ($connection->inTransaction()) {
+				//DboSource lost track of the transaction; end it directly
+				$connection->rollBack();
+			}
+		}
+		return $leaked;
 	}
 
 	/**
