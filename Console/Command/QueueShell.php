@@ -499,7 +499,7 @@ class QueueShell extends AppShell {
 				'exception' => $thrown,
 			]));
 		} catch (Throwable $e) {
-			$this->_logError('Queue.Worker.afterJob listener failed (job ' . $data['id'] . '): ' . get_class($e) . ': ' . $e->getMessage());
+			CakeLog::write('error', 'Queue.Worker.afterJob listener failed (job ' . $data['id'] . '): ' . get_class($e) . ': ' . $e->getMessage());
 		}
 	}
 

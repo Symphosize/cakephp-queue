@@ -2,6 +2,7 @@
 
 App::uses('QueueShell', 'Queue.Console/Command');
 App::uses('CakeTestCase', 'TestSuite');
+App::uses('BaseLog', 'Log/Engine');
 
 class QueueShellTest extends CakeTestCase {
 
@@ -232,11 +233,23 @@ class QueueShellTest extends CakeTestCase {
 			throw new RuntimeException('a listener failed');
 		};
 		CakeEventManager::instance()->attach($listener, 'Queue.Worker.afterJob');
+		ErrorOnlyTestLog::$messages = [];
+		CakeLog::config('errorOnlyTest', ['engine' => 'ErrorOnlyTestLog', 'types' => ['error']]);
 		try {
 			$runWorker();
 		} finally {
 			CakeEventManager::instance()->detach($listener, 'Queue.Worker.afterJob');
+			CakeLog::drop('errorOnlyTest');
 		}
+
+		$failures = array_values(array_filter(ErrorOnlyTestLog::$messages, function ($message) {
+			return strpos($message, 'Queue.Worker.afterJob listener failed') === 0;
+		}));
+		$this->assertSame([
+			'Queue.Worker.afterJob listener failed (job 1): RuntimeException: a listener failed',
+			'Queue.Worker.afterJob listener failed (job 2): RuntimeException: a listener failed',
+			'Queue.Worker.afterJob listener failed (job 3): RuntimeException: a listener failed',
+		], $failures);
 
 		$this->assertSame([1, 2, 3], array_map(function ($data) {
 			return $data['job']['id'];
@@ -307,6 +320,16 @@ class TestQueueShell extends QueueShell {
 		}
 
 		return $this->_taskConf;
+	}
+
+}
+
+class ErrorOnlyTestLog extends BaseLog {
+
+	public static $messages = [];
+
+	public function write($type, $message) {
+		static::$messages[] = $message;
 	}
 
 }
