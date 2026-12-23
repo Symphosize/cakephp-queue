@@ -7,6 +7,8 @@ if (!defined('FORMAT_DB_DATETIME')) {
 
 App::uses('Folder', 'Utility');
 App::uses('AppShell', 'Console/Command');
+App::uses('CakeEvent', 'Event');
+App::uses('CakeEventManager', 'Event');
 
 /**
  * Main shell to init and run queue workers.
@@ -237,6 +239,7 @@ class QueueShell extends AppShell {
 					$this->out('Running Job of type "' . $data['jobtype'] . '"');
 					$taskname = 'Queue' . $data['jobtype'];
 					$thrownMessage = null;
+					$thrown = null;
 
 					// Catch Throwable, not just Exception: on PHP 7 a TypeError or a call on null is an Error,
 					// and an uncaught one kills the worker. The lookup is inside so a jobtype with no task fails too.
@@ -252,6 +255,7 @@ class QueueShell extends AppShell {
 						$return = $this->{$taskname}->run($data['data'], $data['id']);
 					} catch (Throwable $e) {
 						$return = false;
+						$thrown = $e;
 						$thrownMessage = get_class($e) . ': ' . $e->getMessage();
 						$this->_logError($taskname . "\n\n" . $thrownMessage . "\n\n" . $e->getTraceAsString());
 					}
@@ -268,6 +272,7 @@ class QueueShell extends AppShell {
 						$this->out('Job did not finish, requeued.');
 					}
 					$this->_messagesProcessed++;
+					$this->_dispatchAfterJob($data, (bool)$return, $thrown);
 				} elseif (Configure::read('Queue.exitwhennothingtodo')) {
 					$this->out('nothing to do, exiting.');
 					$this->_exit = true;
@@ -411,6 +416,7 @@ class QueueShell extends AppShell {
                     }
                     $taskname = 'Queue' . $data['jobtype'];
                     $thrownMessage = null;
+                    $thrown = null;
 
                     // Catch Throwable, not just Exception: on PHP 7 a TypeError or a call on null is an Error,
                     // and an uncaught one kills the worker, so SQS hands the message to the next worker and kills that too.
@@ -427,6 +433,7 @@ class QueueShell extends AppShell {
                         $return = $this->{$taskname}->run($data['data'], $data['id']);
                     } catch (Throwable $e) {
                         $return = false;
+                        $thrown = $e;
                         $thrownMessage = get_class($e) . ': ' . $e->getMessage();
                         $this->_logError($taskname . "\n\n" . $thrownMessage . "\n\n" . $e->getTraceAsString());
                     }
@@ -444,6 +451,7 @@ class QueueShell extends AppShell {
                         $this->out('Job failed.');
                     }
                     $this->_messagesProcessed++;
+                    $this->_dispatchAfterJob($data, (bool)$return, $thrown);
                 } elseif (Configure::read('Queue.exitwhennothingtodo')) {
                     $this->out('nothing to do, exiting.');
                     $this->_exit = true;
@@ -473,6 +481,27 @@ class QueueShell extends AppShell {
             unlink($pidFilePath . 'queue_' . $pid . '.pid');
         }
     }
+
+/**
+ * Sends Queue.Worker.afterJob, also when the job threw. This process keeps the same models and
+ * tasks for every job, so the app can clear what a job left behind before the next one runs.
+ *
+ * @param array $data The job
+ * @param bool $success Whether the job finished
+ * @param Throwable|null $thrown What the job threw
+ * @return void
+ */
+	protected function _dispatchAfterJob(array $data, $success, $thrown) {
+		try {
+			CakeEventManager::instance()->dispatch(new CakeEvent('Queue.Worker.afterJob', $this, [
+				'job' => $data,
+				'success' => $success,
+				'exception' => $thrown,
+			]));
+		} catch (Throwable $e) {
+			CakeLog::write('error', 'Queue.Worker.afterJob listener failed (job ' . $data['id'] . '): ' . get_class($e) . ': ' . $e->getMessage());
+		}
+	}
 
 /**
  * Manually trigger a Finished job cleanup.
