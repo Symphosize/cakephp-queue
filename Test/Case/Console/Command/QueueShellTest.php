@@ -2,6 +2,7 @@
 
 App::uses('QueueShell', 'Queue.Console/Command');
 App::uses('CakeTestCase', 'TestSuite');
+App::uses('BaseLog', 'Log/Engine');
 
 class QueueShellTest extends CakeTestCase {
 
@@ -164,6 +165,113 @@ class QueueShellTest extends CakeTestCase {
 		$this->assertSame(3, count(array_keys($this->QueueShell->out, 'Job failed.')));
 	}
 
+/**
+ * Every job sends Queue.Worker.afterJob, also when it threw, and a listener that throws
+ * does not stop the worker.
+ *
+ * @return void
+ */
+	public function testRunworkersqsSendsAfterJobForEveryJob() {
+		$jobs = [
+			['id' => 1, 'jobtype' => 'ThrowsTypeError', 'data' => null, 'sqsReceiptHandle' => 'r1'],
+			['id' => 2, 'jobtype' => 'ReturnsFalse', 'data' => null, 'sqsReceiptHandle' => 'r2'],
+			['id' => 3, 'jobtype' => 'ReturnsTrue', 'data' => null, 'sqsReceiptHandle' => 'r3'],
+		];
+		$QueuedTask = $this->getMock('QueuedTask', ['requestSqsJob', 'markJobFailedSqs', 'markJobDoneSqs', 'cleanOldJobs']);
+		$QueuedTask->expects($this->exactly(4))->method('requestSqsJob')->will($this->returnCallback(
+			function () use ($QueuedTask, &$jobs) {
+				if ($jobs) {
+					return array_shift($jobs);
+				}
+				$QueuedTask->exit = true;
+				return [];
+			}
+		));
+		$this->QueueShell->QueuedTask = $QueuedTask;
+		$this->QueueShell->args = ['queue-url'];
+
+		$this->assertAfterJobIsSentForEachJob(function () {
+			$this->QueueShell->runworkersqs();
+		});
+	}
+
+/**
+ * The database worker sends Queue.Worker.afterJob for every job too.
+ *
+ * @return void
+ */
+	public function testRunworkerSendsAfterJobForEveryJob() {
+		$jobs = [
+			['id' => 1, 'jobtype' => 'ThrowsTypeError', 'data' => null],
+			['id' => 2, 'jobtype' => 'ReturnsFalse', 'data' => null],
+			['id' => 3, 'jobtype' => 'ReturnsTrue', 'data' => null],
+		];
+		$QueuedTask = $this->getMock('QueuedTask', ['requestJob', 'markJobFailed', 'markJobDone', 'cleanOldJobs']);
+		$QueuedTask->expects($this->exactly(4))->method('requestJob')->will($this->returnCallback(
+			function () use ($QueuedTask, &$jobs) {
+				if ($jobs) {
+					return array_shift($jobs);
+				}
+				$QueuedTask->exit = true;
+				return [];
+			}
+		));
+		$this->QueueShell->QueuedTask = $QueuedTask;
+
+		$this->assertAfterJobIsSentForEachJob(function () {
+			$this->QueueShell->runworker();
+		});
+	}
+
+	private function assertAfterJobIsSentForEachJob(callable $runWorker) {
+		$this->QueueShell->QueueThrowsTypeError = new ThrowsTypeErrorTestTask();
+		$this->QueueShell->QueueReturnsFalse = new ReturnsFalseTestTask();
+		$this->QueueShell->QueueReturnsTrue = new ReturnsTrueTestTask();
+		$events = [];
+		$listener = function (CakeEvent $event) use (&$events) {
+			$events[] = $event->data;
+			throw new RuntimeException('a listener failed');
+		};
+		CakeEventManager::instance()->attach($listener, 'Queue.Worker.afterJob');
+		ErrorOnlyTestLog::$messages = [];
+		CakeLog::config('errorOnlyTest', ['engine' => 'ErrorOnlyTestLog', 'types' => ['error']]);
+		try {
+			$runWorker();
+		} finally {
+			CakeEventManager::instance()->detach($listener, 'Queue.Worker.afterJob');
+			CakeLog::drop('errorOnlyTest');
+		}
+
+		$failures = array_values(array_filter(ErrorOnlyTestLog::$messages, function ($message) {
+			return strpos($message, 'Queue.Worker.afterJob listener failed') === 0;
+		}));
+		$this->assertSame([
+			'Queue.Worker.afterJob listener failed (job 1): RuntimeException: a listener failed',
+			'Queue.Worker.afterJob listener failed (job 2): RuntimeException: a listener failed',
+			'Queue.Worker.afterJob listener failed (job 3): RuntimeException: a listener failed',
+		], $failures);
+
+		$this->assertSame([1, 2, 3], array_map(function ($data) {
+			return $data['job']['id'];
+		}, $events));
+		$this->assertSame([false, false, true], array_map(function ($data) {
+			return $data['success'];
+		}, $events));
+		$this->assertInstanceOf('TypeError', $events[0]['exception']);
+		$this->assertNull($events[1]['exception']);
+		$this->assertNull($events[2]['exception']);
+	}
+
+}
+
+class ReturnsTrueTestTask {
+
+	public $autoUnserialize = false;
+
+	public function run($data, $id) {
+		return true;
+	}
+
 }
 
 class ThrowsTypeErrorTestTask {
@@ -212,6 +320,16 @@ class TestQueueShell extends QueueShell {
 		}
 
 		return $this->_taskConf;
+	}
+
+}
+
+class ErrorOnlyTestLog extends BaseLog {
+
+	public static $messages = [];
+
+	public function write($type, $message) {
+		static::$messages[] = $message;
 	}
 
 }
