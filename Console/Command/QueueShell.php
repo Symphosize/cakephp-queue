@@ -6,6 +6,7 @@ if (!defined('FORMAT_DB_DATETIME')) {
 }
 
 App::uses('Folder', 'Utility');
+App::uses('ConnectionManager', 'Model');
 App::uses('AppShell', 'Console/Command');
 App::uses('CakeEvent', 'Event');
 App::uses('CakeEventManager', 'Event');
@@ -422,6 +423,9 @@ class QueueShell extends AppShell {
                     // and an uncaught one kills the worker, so SQS hands the message to the next worker and kills that too.
                     // The lookup is inside so a jobtype with no task in this image fails too.
                     try {
+                        if (!$this->hasTask($taskname) && !isset($this->{$taskname})) {
+                            throw new RuntimeException('No ' . $taskname . 'Task found for job type "' . $data['jobtype'] . '"');
+                        }
                         // The task object is reused for every job this worker runs: clear the last job's reason.
                         $task = $this->{$taskname};
                         if (isset($task->failureMessage)) {
@@ -435,7 +439,17 @@ class QueueShell extends AppShell {
                         $return = false;
                         $thrown = $e;
                         $thrownMessage = get_class($e) . ': ' . $e->getMessage();
-                        $this->_logError($taskname . "\n\n" . $thrownMessage . "\n\n" . $e->getTraceAsString());
+                        $this->_logError($taskname . ' (job ' . $data['id'] . ")\n\n" . $thrownMessage . "\n\n" . $e->getTraceAsString());
+                    }
+
+                    //must run before marking the job, which writes through the same connections
+                    if ($this->_rollbackOpenTransactions() > 0) {
+                        $leakMessage = $taskname . ' left a database transaction open (job ' . $data['id'] . '); rolled back';
+                        $this->_logError($leakMessage);
+                        $return = false;
+                        if ($thrownMessage === null) {
+                            $thrownMessage = $leakMessage;
+                        }
                     }
 
                     if ($return) {
@@ -689,6 +703,35 @@ class QueueShell extends AppShell {
 		}
 	}
 
+/**
+ * Roll back any transaction a job left open on a loaded datasource.
+ * rollback() only drops one nesting level per call, so it repeats until PDO
+ * reports the transaction closed.
+ *
+ * @return int Number of datasources that had an open transaction.
+ */
+	protected function _rollbackOpenTransactions() {
+		$leaked = 0;
+		foreach (ConnectionManager::sourceList() as $name) {
+			$db = ConnectionManager::getDataSource($name);
+			if (!($db instanceof DboSource)) {
+				continue;
+			}
+			$connection = $db->getConnection();
+			if (!($connection instanceof PDO) || !$connection->inTransaction()) {
+				continue;
+			}
+			$leaked++;
+			while ($connection->inTransaction() && $db->rollback()) {
+			}
+			if ($connection->inTransaction()) {
+				//DboSource lost track of the transaction; end it directly
+				$connection->rollBack();
+			}
+		}
+		return $leaked;
+	}
+
 	/**
 	 * Timestamped log.
 	 *
@@ -700,7 +743,8 @@ class QueueShell extends AppShell {
 	protected function _logError($message = '') {
 		# log?
 		if (Configure::read('Queue.log')) {
-			CakeLog::write('queue-error', $message);
+			//no log engine handles a 'queue-error' type, so these were silently dropped
+			CakeLog::write('error', 'Queue: ' . $message);
 		}
 	}
 
