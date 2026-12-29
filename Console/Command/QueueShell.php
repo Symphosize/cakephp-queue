@@ -422,6 +422,9 @@ class QueueShell extends AppShell {
                     // and an uncaught one kills the worker, so SQS hands the message to the next worker and kills that too.
                     // The lookup is inside so a jobtype with no task in this image fails too.
                     try {
+                        if (!$this->hasTask($taskname) && !isset($this->{$taskname})) {
+                            throw new RuntimeException('No ' . $taskname . 'Task found for job type "' . $data['jobtype'] . '"');
+                        }
                         // The task object is reused for every job this worker runs: clear the last job's reason.
                         $task = $this->{$taskname};
                         if (isset($task->failureMessage)) {
@@ -435,7 +438,7 @@ class QueueShell extends AppShell {
                         $return = false;
                         $thrown = $e;
                         $thrownMessage = get_class($e) . ': ' . $e->getMessage();
-                        $this->_logError($taskname . "\n\n" . $thrownMessage . "\n\n" . $e->getTraceAsString());
+                        $this->_logError($taskname . ' (job ' . $data['id'] . ")\n\n" . $thrownMessage . "\n\n" . $e->getTraceAsString());
                     }
 
                     if ($return) {
@@ -700,7 +703,8 @@ class QueueShell extends AppShell {
 	protected function _logError($message = '') {
 		# log?
 		if (Configure::read('Queue.log')) {
-			CakeLog::write('queue-error', $message);
+			//no log engine handles a 'queue-error' type, so these were silently dropped
+			CakeLog::write('error', 'Queue: ' . $message);
 		}
 	}
 
